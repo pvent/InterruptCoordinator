@@ -1,20 +1,20 @@
 local ADDON_NAME = "InterruptCooldownTracker"
-local ADDON_VERSION = "1.2.4"
+local ADDON_VERSION = "1.2.5"
 
 local interruptCatalog = {
     { class = "WARRIOR", ids = { 72, 1671, 1672, 29704 }, cooldown = 12, sharedCooldownGroup = "warriorShieldBashPummel" },
     { class = "WARRIOR", ids = { 6554, 6552 }, cooldown = 10, sharedCooldownGroup = "warriorShieldBashPummel" },
     { class = "MAGE", ids = { 2139 }, cooldown = 24 },
-    { class = "ROGUE", ids = { 1767, 1766 }, cooldown = 10 },
+    { class = "ROGUE", ids = { 1767, 1766, 1768, 1769, 38768 }, cooldown = 10 },
     { class = "HUNTER", ids = { 34490 }, cooldown = 20 },
     { class = "SHAMAN", ids = { 25454, 10414, 10413, 10412, 8046, 8045, 8044, 8042 }, cooldown = 6 },
     { class = "PRIEST", ids = { 15487 }, cooldown = 45 },
-    { class = "WARLOCK", ids = { 19647 }, cooldown = 24, pet = true },
+    { class = "WARLOCK", ids = { 19647, 19244 }, cooldown = 24, pet = true },
 }
 
 local secondaryCatalog = {
     { class = "WARRIOR", ids = { 100, 6178, 11578 }, cooldown = 15 },
-    { class = "WARRIOR", ids = { 20252, 20616, 20617, 25272 }, cooldown = 30 },
+    { class = "WARRIOR", ids = { 20252, 20616, 20617, 25272, 25275 }, cooldown = 30 },
     { class = "WARRIOR", ids = { 676 }, cooldown = 60 },
     { class = "WARRIOR", ids = { 12809 }, cooldown = 45 },
     { class = "WARRIOR", ids = { 5246 }, cooldown = 180 },
@@ -24,14 +24,16 @@ local secondaryCatalog = {
     { class = "HUNTER", ids = { 19503 }, cooldown = 30 },
     { class = "HUNTER", ids = { 1499, 14310, 14311 }, cooldown = 30 },
     { class = "ROGUE", ids = { 408, 8643 }, cooldown = 20 },
-    { class = "ROGUE", ids = { 1776, 1777, 8629, 11285, 11286 }, cooldown = 10 },
+    { class = "ROGUE", ids = { 1776, 1777, 8629, 11285, 11286, 38764 }, cooldown = 10 },
     { class = "ROGUE", ids = { 2094 }, cooldown = 180 },
     { class = "PRIEST", ids = { 8122, 8124, 10888, 10890 }, cooldown = 30 },
-    { class = "MAGE", ids = { 31661, 33041, 33042 }, cooldown = 20 },
+    { class = "MAGE", ids = { 31661, 33041, 33042, 33043 }, cooldown = 20 },
     { class = "WARLOCK", ids = { 6789, 17925, 17926, 27223 }, cooldown = 120 },
     { class = "WARLOCK", ids = { 30283, 30413, 30414 }, cooldown = 20 },
     { class = "DRUID", ids = { 5211, 6798, 8983 }, cooldown = 60 },
     { class = "DRUID", ids = { 22570 }, cooldown = 10 },
+    { class = "DRUID", ids = { 16979 }, cooldown = 15 },
+    { race = "BLOODELF", ids = { 28730, 25046 }, cooldown = 120 },
 }
 
 local catalogById = {}
@@ -78,8 +80,26 @@ local function updateCellMetrics()
     cellHeight = iconSize + memberLabelHeight + (db.backgroundPadding * 2)
 end
 
+local ownRealm
+local function realmKey(realm)
+    return (string.lower(realm or ""):gsub("[%s%-]", ""))
+end
+
+-- "Name", "Name-" and "Name-OwnRealm" all refer to the same player.
 local function nameKey(name)
-    return string.lower((name or ""):gsub("%s+", ""))
+    local key = string.lower((string.gsub(name or "", "%s+", "")))
+    local base, realm = key:match("^([^-]+)%-(.*)$")
+    if not base then
+        return key
+    end
+    if not ownRealm or ownRealm == "" then
+        ownRealm = realmKey(GetRealmName and GetRealmName())
+    end
+    realm = realmKey(realm)
+    if realm == "" or realm == ownRealm then
+        return base
+    end
+    return key
 end
 
 local function shortName(name)
@@ -176,7 +196,7 @@ end
 
 local function findMember(sourceName, roster, sourceGUID)
     local sourceShortName = nameKey(shortName(sourceName))
-    if sourceGUID then
+    if sourceGUID and sourceGUID ~= "" then
         for _, member in ipairs(roster) do
             if member.guid == sourceGUID then
                 return member
@@ -194,6 +214,7 @@ local function findMember(sourceName, roster, sourceGUID)
                 return member
             end
         end
+        return nil
     end
 
     for _, member in ipairs(roster) do
@@ -244,8 +265,8 @@ local function findMember(sourceName, roster, sourceGUID)
     return matchedMember
 end
 
-local function recordInterrupt(sourceName, spellId)
-    if not trackingEnabled or not sourceName or not spellId then
+local function recordInterrupt(member, spellId)
+    if not trackingEnabled then
         return
     end
     local ability = catalogById[spellId]
@@ -254,11 +275,6 @@ local function recordInterrupt(sourceName, spellId)
         or (not ability.secondary and db.blacklist[ability.blacklistKey]) then
         return
     end
-    local member = findMember(sourceName, getRoster())
-    if not member then
-        return
-    end
-
     local now = GetTime()
     estimates[member.key] = estimates[member.key] or {}
     local previous = estimates[member.key][spellId]
@@ -278,43 +294,18 @@ local function processCombatLog(args)
         return false
     end
 
+    -- Only the caster and the cast spell count. Matching any other argument would credit
+    -- group members with abilities that enemies used on them.
     local modernEvent = type(args[3]) == "boolean"
-    local sourceNameIndex = modernEvent and 5 or 4
-    local spellIdIndex = modernEvent and 12 or 11
-    local roster = getRoster()
-    local sourceGUIDIndex = modernEvent and 4 or 3
-    local member = findMember(args[sourceNameIndex], roster, args[sourceGUIDIndex])
-
-    if not member then
-        for index = 3, #args do
-            if type(args[index]) == "string" then
-                member = findMember(args[index], roster, args[sourceGUIDIndex])
-                if member then
-                    break
-                end
-            end
-        end
+    local spellId = tonumber(args[modernEvent and 12 or 11])
+    if not spellId or not catalogById[spellId] then
+        return false
     end
+    local member = findMember(args[modernEvent and 5 or 4], getRoster(), args[modernEvent and 4 or 3])
     if not member then
         return false
     end
-
-    local spellId = tonumber(args[spellIdIndex])
-    if not catalogById[spellId] then
-        local firstSpellArgument = modernEvent and 12 or 11
-        for index = firstSpellArgument, #args do
-            local candidate = tonumber(args[index])
-            if catalogById[candidate] then
-                spellId = candidate
-                break
-            end
-        end
-    end
-    if not catalogById[spellId] then
-        return false
-    end
-
-    recordInterrupt(member.name, spellId)
+    recordInterrupt(member, spellId)
     return true
 end
 
@@ -434,6 +425,13 @@ local function makeButton()
     end)
     button:SetScript("OnLeave", function()
         GameTooltip:Hide()
+    end)
+    -- Icons cover most of the bar and take the mouse, so pass dragging through to it.
+    button:SetScript("OnMouseDown", function(_, mouseButton)
+        bar:GetScript("OnMouseDown")(bar, mouseButton)
+    end)
+    button:SetScript("OnMouseUp", function(_, mouseButton)
+        bar:GetScript("OnMouseUp")(bar, mouseButton)
     end)
     return button
 end
@@ -866,10 +864,7 @@ local function initialize()
     end
     db = InterruptCooldownTrackerDB or {}
     InterruptCooldownTrackerDB = db
-    if db.version ~= ADDON_VERSION then
-        db.trackingEnabled = true
-        db.version = ADDON_VERSION
-    end
+    db.version = ADDON_VERSION
     db.trackingEnabled = db.trackingEnabled ~= false
     db.perRow = math.max(1, math.min(10, tonumber(db.perRow) or 6))
     db.maxRows = math.max(1, math.min(10, tonumber(db.maxRows) or 3))
@@ -1015,14 +1010,20 @@ eventFrame:SetScript("OnEvent", function(_, event, ...)
         combatActive = UnitAffectingCombat and UnitAffectingCombat("player") or false
         updateBar()
     elseif event == "COMBAT_LOG_EVENT_UNFILTERED" then
-        local args = { ... }
-        if CombatLogGetCurrentEventInfo then
-            args = { CombatLogGetCurrentEventInfo() }
+        if not initialized or not trackingEnabled then
+            return
         end
-        if trackingEnabled then
-            processCombatLog(args)
+        local getInfo = CombatLogGetCurrentEventInfo
+        local eventType = select(2, ...)
+        if getInfo then
+            eventType = select(2, getInfo())
         end
-        updateBar()
+        if eventType ~= "SPELL_CAST_SUCCESS" and eventType ~= "SPELL_INTERRUPT" then
+            return
+        end
+        if processCombatLog(getInfo and { getInfo() } or { ... }) then
+            updateBar()
+        end
     end
 end)
 
@@ -1037,9 +1038,6 @@ eventFrame:SetScript("OnUpdate", function(_, elapsed)
     end
 end)
 
-local loaded, loadError = pcall(initialize)
-if not loaded then
-    print("Interrupt Cooldown Tracker initialization failed: " .. tostring(loadError))
-else
-    print("Interrupt Cooldown Tracker loaded. Use /ict or /interruptcooldowntracker for settings.")
-end
+-- Do not initialize here: saved settings only become available at ADDON_LOADED, and
+-- initializing earlier would keep using a table that the game then replaces.
+print("Interrupt Cooldown Tracker loaded. Use /ict or /interruptcooldowntracker for settings.")

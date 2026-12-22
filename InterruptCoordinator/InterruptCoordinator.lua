@@ -1,5 +1,5 @@
 local PREFIX = "IC"
-local ADDON_VERSION = "1.0.3"
+local ADDON_VERSION = "1.0.4"
 local HEARTBEAT_SECONDS = 20
 local STALE_SECONDS = 45
 local VERSION_CHECK_SECONDS = 5
@@ -9,16 +9,16 @@ local interruptCatalog = {
     { class = "WARRIOR", ids = { 72, 1671, 1672, 29704 }, cooldown = 12, sharedCooldownGroup = "warriorShieldBashPummel" },
     { class = "WARRIOR", ids = { 6554, 6552 }, cooldown = 10, sharedCooldownGroup = "warriorShieldBashPummel" },
     { class = "MAGE", ids = { 2139 }, cooldown = 24 },
-    { class = "ROGUE", ids = { 1767, 1766 }, cooldown = 10 },
+    { class = "ROGUE", ids = { 1767, 1766, 1768, 1769, 38768 }, cooldown = 10 },
     { class = "HUNTER", ids = { 34490 }, cooldown = 20 },
     { class = "SHAMAN", ids = { 25454, 10414, 10413, 10412, 8046, 8045, 8044, 8042 }, cooldown = 6 },
     { class = "PRIEST", ids = { 15487 }, cooldown = 45 },
-    { class = "WARLOCK", ids = { 19647 }, cooldown = 24, pet = true },
+    { class = "WARLOCK", ids = { 19647, 19244 }, cooldown = 24, pet = true },
 }
 
 local secondaryCatalog = {
     { class = "WARRIOR", ids = { 100, 6178, 11578 }, cooldown = 15 },
-    { class = "WARRIOR", ids = { 20252, 20616, 20617, 25272 }, cooldown = 30 },
+    { class = "WARRIOR", ids = { 20252, 20616, 20617, 25272, 25275 }, cooldown = 30 },
     { class = "WARRIOR", ids = { 676 }, cooldown = 60 },
     { class = "WARRIOR", ids = { 12809 }, cooldown = 45 },
     { class = "WARRIOR", ids = { 5246 }, cooldown = 180 },
@@ -28,14 +28,16 @@ local secondaryCatalog = {
     { class = "HUNTER", ids = { 19503 }, cooldown = 30 },
     { class = "HUNTER", ids = { 1499, 14310, 14311 }, cooldown = 30 },
     { class = "ROGUE", ids = { 408, 8643 }, cooldown = 20 },
-    { class = "ROGUE", ids = { 1776, 1777, 8629, 11285, 11286 }, cooldown = 10 },
+    { class = "ROGUE", ids = { 1776, 1777, 8629, 11285, 11286, 38764 }, cooldown = 10 },
     { class = "ROGUE", ids = { 2094 }, cooldown = 180 },
     { class = "PRIEST", ids = { 8122, 8124, 10888, 10890 }, cooldown = 30 },
-    { class = "MAGE", ids = { 31661, 33041, 33042 }, cooldown = 20 },
+    { class = "MAGE", ids = { 31661, 33041, 33042, 33043 }, cooldown = 20 },
     { class = "WARLOCK", ids = { 6789, 17925, 17926, 27223 }, cooldown = 120 },
     { class = "WARLOCK", ids = { 30283, 30413, 30414 }, cooldown = 20 },
     { class = "DRUID", ids = { 5211, 6798, 8983 }, cooldown = 60 },
     { class = "DRUID", ids = { 22570 }, cooldown = 10 },
+    { class = "DRUID", ids = { 16979 }, cooldown = 15 },
+    { race = "BLOODELF", ids = { 28730, 25046 }, cooldown = 120 },
 }
 
 local catalogById = {}
@@ -108,6 +110,8 @@ local localKey
 local refreshElapsed = 0
 local heartbeatElapsed = 0
 local publishAt
+local publishForced = false
+local lastSent
 local requestStatus = false
 local rosterRequestRetryAt
 local rosterRequestRetries = 0
@@ -182,8 +186,26 @@ local function getFullName(unit)
     return name
 end
 
+local ownRealm
+local function realmKey(realm)
+    return (string.lower(realm or ""):gsub("[%s%-]", ""))
+end
+
+-- "Name", "Name-" and "Name-OwnRealm" all refer to the same player.
 local function nameKey(name)
-    return string.lower((name or ""):gsub("%s+", ""))
+    local key = string.lower((string.gsub(name or "", "%s+", "")))
+    local base, realm = key:match("^([^-]+)%-(.*)$")
+    if not base then
+        return key
+    end
+    if not ownRealm or ownRealm == "" then
+        ownRealm = realmKey(GetRealmName and GetRealmName())
+    end
+    realm = realmKey(realm)
+    if realm == "" or realm == ownRealm then
+        return base
+    end
+    return key
 end
 
 local function getRaidMemberCount()
@@ -350,7 +372,33 @@ local function formatRemaining(seconds)
     return "CD " .. math.ceil(seconds) .. "s"
 end
 
-local function publishLocalStatus()
+-- Whether the group already knows this state, allowing for whole-second rounding.
+local function isAlreadySent(abilities, dead, now)
+    if not lastSent or lastSent.dead ~= dead or lastSent.count ~= #abilities then
+        return false
+    end
+    for _, ability in ipairs(abilities) do
+        local sentReadyAt = lastSent.readyAt[ability.id]
+        if not sentReadyAt then
+            return false
+        end
+        local sentRemaining = math.max(0, sentReadyAt - now)
+        if math.abs(sentRemaining - ability.remaining) > 1.5 then
+            return false
+        end
+    end
+    return true
+end
+
+local function schedulePublish(delay, forced)
+    local at = GetTime() + delay
+    if not publishAt or at < publishAt then
+        publishAt = at
+    end
+    publishForced = publishForced or forced or false
+end
+
+local function publishLocalStatus(forced)
     localAbilities = collectLocalAbilities()
     localKey = nameKey(getFullName("player"))
     local dead = UnitIsDeadOrGhost("player")
@@ -360,6 +408,15 @@ local function publishLocalStatus()
         dead = dead,
         receivedAt = GetTime(),
     }
+
+    local now = GetTime()
+    if not forced and isAlreadySent(localAbilities, dead, now) then
+        return
+    end
+    lastSent = { dead = dead, count = #localAbilities, readyAt = {} }
+    for _, ability in ipairs(localAbilities) do
+        lastSent.readyAt[ability.id] = now + ability.remaining
+    end
 
     local parts = {}
     for _, ability in ipairs(localAbilities) do
@@ -555,16 +612,16 @@ local function recordEstimatedInterrupt(sourceName, spellId)
 end
 
 local function handleCombatLog(...)
-    local eventArgs = { ... }
+    local _, eventType, _, _, sourceName, _, _, _, _, _, _, spellId
     if CombatLogGetCurrentEventInfo then
-        eventArgs = { CombatLogGetCurrentEventInfo() }
+        _, eventType, _, _, sourceName, _, _, _, _, _, _, spellId = CombatLogGetCurrentEventInfo()
+    else
+        _, eventType, _, _, sourceName, _, _, _, _, _, _, spellId = ...
     end
-    local eventType = eventArgs[2]
     if eventType ~= "SPELL_CAST_SUCCESS" and eventType ~= "SPELL_INTERRUPT" then
         return
     end
-    local sourceName = eventArgs[5]
-    local spellId = tonumber(eventArgs[12])
+    spellId = tonumber(spellId)
     if spellId and recordEstimatedInterrupt(sourceName, spellId) then
         sendMessage("E|" .. sourceName .. "|" .. spellId)
     end
@@ -572,7 +629,8 @@ end
 
 local function handleAddonMessage(sender, message)
     if message == "Q" then
-        publishLocalStatus()
+        -- Everyone asks at once after a roster change; one delayed reply answers them all.
+        schedulePublish(0.2 + math.random(), true)
     elseif message:sub(1, 2) == "S|" then
         receiveStatus(sender, message)
     elseif message == "VQ" then
@@ -2120,6 +2178,9 @@ local function createConfigFrame()
     secondaryBlacklistFrame:SetScript("OnHide", function()
         blacklistButton:SetText("Blacklist...")
     end)
+    configFrame:SetScript("OnHide", function()
+        secondaryBlacklistFrame:Hide()
+    end)
     addConfigOption("primaryGap", "Primary-to-groups spacing", -432, 0, 48, 4)
     addConfigOption("sectionGap", "Section spacing", -471, 0, 48, 4)
     addConfigOption("iconGap", "Icon spacing", -510, 0, 24, 2)
@@ -2249,7 +2310,7 @@ SlashCmdList.INTERRUPTCOORDINATOR = function(command)
         local visible = normalized == "show" or not frame:IsShown()
         setBarVisible(visible)
         if visible then
-            publishLocalStatus()
+            publishLocalStatus(true)
             requestGroupStatus()
         end
     elseif normalized == "edit" then
@@ -2257,7 +2318,7 @@ SlashCmdList.INTERRUPTCOORDINATOR = function(command)
     elseif normalized == "versions" then
         checkGroupVersions()
     elseif normalized == "report" then
-        publishLocalStatus()
+        publishLocalStatus(true)
         requestGroupStatus()
         updatePanel()
     elseif normalized == "hide" then
@@ -2311,7 +2372,7 @@ events:SetScript("OnEvent", function(_, event, ...)
         end
         local initialized, initializationError = pcall(createPanel)
         if initialized then
-            publishLocalStatus()
+            publishLocalStatus(true)
             requestGroupStatus()
         else
             print("Interrupt Coordinator: panel initialization failed: " .. tostring(initializationError))
@@ -2319,21 +2380,21 @@ events:SetScript("OnEvent", function(_, event, ...)
     elseif event == "UNIT_PET" then
         local unit = ...
         if unit == "player" then
-            publishAt = GetTime() + 0.25
+            schedulePublish(0.25)
         end
     elseif event == "PARTY_MEMBERS_CHANGED" or event == "RAID_ROSTER_UPDATE" or event == "GROUP_ROSTER_UPDATE" then
         requestStatus = true
         rosterRequestRetries = 0
         rosterRequestRetryAt = GetTime() + 0.75
-        publishAt = GetTime() + 0.5
+        schedulePublish(0.5, true)
         if panelReady then
             updateIconBar()
         end
     elseif event == "SPELL_UPDATE_COOLDOWN" or event == "SPELLS_CHANGED" or event == "PET_BAR_UPDATE" or event == "PLAYER_DEAD" or event == "PLAYER_ALIVE" or event == "PLAYER_UNGHOST" then
-        publishAt = GetTime() + 0.25
+        schedulePublish(0.25)
     else
         requestStatus = true
-        publishAt = GetTime() + 0.5
+        schedulePublish(0.5, true)
     end
 end)
 
@@ -2341,8 +2402,9 @@ events:SetScript("OnUpdate", function(_, elapsed)
     refreshElapsed = refreshElapsed + elapsed
     heartbeatElapsed = heartbeatElapsed + elapsed
     if publishAt and GetTime() >= publishAt then
-        publishAt = nil
-        publishLocalStatus()
+        local forced = publishForced
+        publishAt, publishForced = nil, false
+        publishLocalStatus(forced)
     end
     if requestStatus then
         requestStatus = false
@@ -2359,7 +2421,7 @@ events:SetScript("OnUpdate", function(_, elapsed)
     end
     if heartbeatElapsed >= HEARTBEAT_SECONDS then
         heartbeatElapsed = 0
-        publishLocalStatus()
+        publishLocalStatus(true)
     end
     if versionCheckActive and GetTime() - versionCheckStartedAt >= VERSION_CHECK_SECONDS then
         versionCheckActive = false
